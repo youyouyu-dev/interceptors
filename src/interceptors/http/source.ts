@@ -782,6 +782,44 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       rawResponseHeaders.flat()
     )
 
+    /**
+     * @note Send the response headers to the client on the next tick.
+     * Without this, the headers stay buffered in the `ServerResponse`
+     * until the first body chunk is written (Node.js flushes the header
+     * together with the first body chunk). If the mocked response is a
+     * stream that hasn't produced its first chunk yet, the request client
+     * never receives the response headers, so `fetch()` stays pending
+     * until that chunk arrives.
+     *
+     * @note Defer to the next tick so a mocked response stream that
+     * errors immediately still surfaces as a response error (the client
+     * never observes a successful response it cannot read).
+     *
+     * @note Write the header as Latin-1 explicitly (the encoding of HTTP
+     * header bytes) instead of using "flushHeaders()": the latter writes
+     * the header string through the socket's default UTF-8 encoding,
+     * corrupting non-ASCII header values.
+     * @see https://github.com/mswjs/msw/issues/2821
+     */
+    const headerState = serverResponse as ServerResponse & {
+      _header?: string | null
+      _headerSent?: boolean
+    }
+
+    setImmediate(() => {
+      if (
+        headerState._headerSent ||
+        headerState._header == null ||
+        responseSocket.destroyed ||
+        socket.destroyed
+      ) {
+        return
+      }
+
+      socket.push(Buffer.from(headerState._header, 'latin1'))
+      headerState._headerSent = true
+    })
+
     let hasEndedSocket = false
 
     /**
